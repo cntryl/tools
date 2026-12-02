@@ -86,13 +86,22 @@ impl BenchSummaryConfig {
         let root = root
             .canonicalize()
             .with_context(|| format!("failed to resolve repository root {}", root.display()))?;
-        Self::build(&root, product_name.into(), report_title.into())
+        let scope = crate::cargo_scope::discover(&root)?;
+        let target = scope.as_ref().map_or_else(
+            || root.join("target"),
+            |scope| scope.target_directory.clone(),
+        );
+        let root = scope
+            .as_ref()
+            .map_or(root, |scope| scope.workspace_root.clone());
+        Self::build(&root, &target, product_name.into(), report_title.into())
     }
 
     #[cfg(test)]
     pub fn for_tests() -> Self {
         Self::build(
             Path::new("."),
+            Path::new("target"),
             "cntryl".to_string(),
             "Cntryl Benchmark Report".to_string(),
         )
@@ -165,14 +174,19 @@ impl BenchSummaryConfig {
         })
     }
 
-    fn build(root: &Path, product_name: String, report_title: String) -> Result<Self> {
+    fn build(
+        root: &Path,
+        target: &Path,
+        product_name: String,
+        report_title: String,
+    ) -> Result<Self> {
         Ok(Self {
             product_name,
             report_title,
             baseline_file: root.join("config").join("bench_baseline.json"),
-            manifest_file: root.join("target").join("bench_results.json"),
-            markdown_report_file: root.join("target").join("bench_summary.md"),
-            adapters: default_adapters(root),
+            manifest_file: target.join("bench_results.json"),
+            markdown_report_file: target.join("bench_summary.md"),
+            adapters: default_adapters(target),
             thresholds: SummaryThresholds {
                 warning_regression_pct: 10.0,
                 critical_regression_pct: 25.0,
@@ -189,25 +203,17 @@ impl BenchSummaryConfig {
     }
 }
 
-fn default_adapters(root: &Path) -> AdapterConfigs {
+fn default_adapters(target: &Path) -> AdapterConfigs {
     AdapterConfigs {
         criterion: Some(CriterionAdapterConfig {
-            input_root: root.join("target").join("criterion"),
-            csv_output: Some(
-                root.join("target")
-                    .join("criterion")
-                    .join("summarize_benchmarks.csv"),
-            ),
+            input_root: target.join("criterion"),
+            csv_output: Some(target.join("criterion").join("summarize_benchmarks.csv")),
             min_reasonable_mean_ns: 1.0,
             max_reasonable_mean_ns: 1e12,
         }),
         stress: Some(StressAdapterConfig {
-            input_root: root.join("target").join("stress"),
-            csv_output: Some(
-                root.join("target")
-                    .join("stress")
-                    .join("stress_summary.csv"),
-            ),
+            input_root: target.join("stress"),
+            csv_output: Some(target.join("stress").join("stress_summary.csv")),
             min_reasonable_duration_ns: 3e9,
             max_reasonable_throughput_ops_per_s: 1e9,
             authoritative_min_samples: 5,

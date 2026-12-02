@@ -1,6 +1,7 @@
 #[path = "summarize_benchmarks/adapters/mod.rs"]
 mod adapters;
 mod benchmark_workflows;
+mod cargo_scope;
 #[path = "summarize_benchmarks/classify.rs"]
 mod classify;
 #[path = "summarize_benchmarks/compare.rs"]
@@ -16,6 +17,7 @@ mod repository_checks;
 mod summarize_benchmarks;
 #[path = "summarize_benchmarks/sweep.rs"]
 mod sweep;
+mod target_modules;
 mod validate_tests;
 
 use clap::{Parser, Subcommand};

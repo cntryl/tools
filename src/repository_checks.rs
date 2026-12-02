@@ -11,12 +11,13 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use regex::Regex;
 use serde::Deserialize;
-use serde_json::Value;
 use walkdir::WalkDir;
 
 fn root(path: &Path) -> Result<PathBuf> {
-    path.canonicalize()
-        .with_context(|| format!("failed to resolve repository root {}", path.display()))
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("failed to resolve repository root {}", path.display()))?;
+    Ok(crate::cargo_scope::discover(&path)?.map_or(path, |scope| scope.workspace_root))
 }
 
 fn read_config<T: for<'de> Deserialize<'de> + Default>(
@@ -73,14 +74,10 @@ pub fn validate_docs(args: ValidateDocsArgs) -> Result<i32> {
         .into_iter()
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
-            if entry.depth() > 0
+            !(entry.depth() > 0
                 && (name == "target"
                     || name.starts_with('.')
-                    || is_excluded(&root, entry.path(), &config.exclude_paths))
-            {
-                return false;
-            }
-            true
+                    || is_excluded(&root, entry.path(), &config.exclude_paths)))
         })
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -264,41 +261,48 @@ fn default_benchmark_workflow() -> String {
     ".github/workflows/bench.yml".into()
 }
 
+fn cargo_glob_matches(pattern: &str, value: &str) -> bool {
+    let Some((prefix, tail)) = pattern.split_once('*') else {
+        return pattern == value;
+    };
+    let Some(mut remainder) = value.strip_prefix(prefix) else {
+        return false;
+    };
+    let middle = if pattern.ends_with('*') {
+        tail
+    } else {
+        let (middle, suffix) = tail.rsplit_once('*').unwrap_or(("", tail));
+        let Some(rest) = remainder.strip_suffix(suffix) else {
+            return false;
+        };
+        remainder = rest;
+        middle
+    };
+    for part in middle.split('*') {
+        let Some(offset) = remainder.find(part) else {
+            return false;
+        };
+        remainder = &remainder[offset + part.len()..];
+    }
+    true
+}
+
 pub fn validate_benchmarks(args: ValidateBenchmarksArgs) -> Result<i32> {
     let root = root(&args.root)?;
     let config = read_config::<RepositoryConfig>(&root, &args.config)?.benchmarks;
-    let metadata: Value = serde_json::from_slice(
-        &Command::new("cargo")
-            .args(["metadata", "--no-deps", "--format-version", "1"])
-            .current_dir(&root)
-            .output()
-            .context("failed to run cargo metadata")?
-            .stdout,
-    )
-    .context("invalid cargo metadata")?;
-    let package = metadata["packages"]
-        .as_array()
-        .and_then(|packages| {
-            packages.iter().find(|package| {
-                package["manifest_path"]
-                    .as_str()
-                    .is_some_and(|path| Path::new(path).parent() == Some(root.as_path()))
-            })
-        })
-        .context("repository package not found in cargo metadata")?;
-    let registered: BTreeSet<String> = package["targets"]
-        .as_array()
-        .unwrap_or(&Vec::new())
+    let scope = crate::cargo_scope::discover(&root)?.context("repository has no Cargo manifest")?;
+    let registered: BTreeSet<(String, String)> = scope
+        .packages
         .iter()
-        .filter(|target| {
-            target["kind"]
-                .as_array()
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bench"))
+        .flat_map(|package| {
+            package
+                .targets
+                .iter()
+                .filter(|target| target.kind.iter().any(|kind| kind == "bench"))
+                .map(|target| (package.name.clone(), target.name.clone()))
         })
-        .filter_map(|target| target["name"].as_str().map(str::to_owned))
         .collect();
-    let bench_re =
-        Regex::new(r#"cargo\s+bench\s+(?:--locked\s+)?--bench\s+['\"`]?([A-Za-z0-9_.*-]+)"#)?;
+    let bench_re = Regex::new(r#"cargo\s+bench\b[^\n]*?--bench\s+['\"`]?([A-Za-z0-9_.*-]+)"#)?;
     let mut errors = Vec::new();
     let mut docs = String::new();
     for path in &config.documentation {
@@ -306,7 +310,7 @@ pub fn validate_benchmarks(args: ValidateBenchmarksArgs) -> Result<i32> {
             .with_context(|| format!("failed to read {path}"))?;
         for capture in bench_re.captures_iter(&text) {
             let target = &capture[1];
-            if !registered.contains(target) {
+            if !registered.iter().any(|(_, name)| name == target) {
                 errors.push(format!("{path} advertises unregistered benchmark {target}"));
             }
         }
@@ -330,35 +334,66 @@ pub fn validate_benchmarks(args: ValidateBenchmarksArgs) -> Result<i32> {
             ));
         }
         workflow_targets.extend(
-            crate::benchmark_workflows::selectors(&text)
+            crate::benchmark_workflows::selectors(&text, &root)
                 .with_context(|| format!("invalid benchmark workflow {path}"))?,
         );
     }
-    for (target, reason) in &config.manual_targets {
-        if !registered.contains(target) {
-            errors.push(format!("manual benchmark target {target} is unregistered"));
+    for (selector, reason) in &config.manual_targets {
+        let (package, target) = selector
+            .split_once("::")
+            .map_or((None, selector.as_str()), |(package, target)| {
+                (Some(package), target)
+            });
+        let matches: Vec<_> = registered
+            .iter()
+            .filter(|(name, bench)| {
+                bench == target && package.is_none_or(|package| package == name)
+            })
+            .collect();
+        if matches.is_empty() {
+            errors.push(format!(
+                "manual benchmark target {selector} is unregistered"
+            ));
+        } else if package.is_none() && matches.len() > 1 {
+            errors.push(format!(
+                "manual benchmark target {selector} is ambiguous; use package::target"
+            ));
         }
         if reason.trim().is_empty() {
-            errors.push(format!("manual benchmark target {target} has no reason"));
+            errors.push(format!("manual benchmark target {selector} has no reason"));
         }
         if !bench_re
             .captures_iter(&docs)
-            .any(|capture| capture[1] == *target)
+            .any(|capture| &capture[1] == target)
         {
             errors.push(format!(
-                "manual benchmark target {target} has no documented command"
+                "manual benchmark target {selector} has no documented command"
             ));
         }
     }
-    for target in registered {
-        if config.manual_targets.contains_key(&target) {
+    for (package, target) in &registered {
+        let qualified = format!("{package}::{target}");
+        if config.manual_targets.contains_key(&qualified)
+            || (config.manual_targets.contains_key(target)
+                && registered.iter().filter(|(_, name)| name == target).count() == 1)
+        {
             continue;
         }
         if !workflow_targets.iter().any(|selector| {
-            selector == &target
-                || selector.contains('*') && target.starts_with(selector.trim_end_matches('*'))
+            let package_matches = selector.package.as_ref().map_or_else(
+                || selector.workspace || scope.default_members.contains(package),
+                |name| name == package,
+            );
+            package_matches
+                && !selector
+                    .excluded
+                    .iter()
+                    .any(|pattern| cargo_glob_matches(pattern, package))
+                && cargo_glob_matches(&selector.target, target)
         }) {
-            errors.push(format!("benchmark workflow does not execute {target}"));
+            errors.push(format!(
+                "benchmark workflow does not execute {target} (package {package})"
+            ));
         }
     }
     if let Some(phrase) = config.not_pr_gate_phrase {
@@ -417,20 +452,55 @@ fn default_max() -> usize {
 pub fn check_module_sizes(args: CheckModuleSizesArgs) -> Result<i32> {
     let root = root(&args.root)?;
     let config = read_config::<RepositoryConfig>(&root, &args.config)?.module_sizes;
-    let src = root.join("src");
+    let scope = crate::cargo_scope::discover(&root)?;
+    let roots = scope.as_ref().map_or_else(
+        || vec![root.clone()],
+        |scope| scope.member_roots.iter().cloned().collect(),
+    );
+    let mut files = BTreeSet::new();
+    for package in roots {
+        let src = package.join("src");
+        let mut entries = WalkDir::new(&src).into_iter();
+        while let Some(entry) = entries.next() {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.depth() == 0 && !src.exists() => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if entry.depth() > 0
+                && entry.file_type().is_dir()
+                && scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.member_roots.contains(entry.path()))
+                && crate::cargo_scope::has_manifest(entry.path())?
+            {
+                entries.skip_current_dir();
+                continue;
+            }
+            if entry.file_type().is_file()
+                && entry.path().extension().is_some_and(|ext| ext == "rs")
+                && entry.file_name() != "tests.rs"
+            {
+                files.insert(entry.into_path());
+            }
+        }
+    }
+    if let Some(scope) = &scope {
+        for target in scope.packages.iter().flat_map(|package| &package.targets) {
+            if target.kind.iter().any(|kind| {
+                matches!(
+                    kind.as_str(),
+                    "lib" | "bin" | "rlib" | "cdylib" | "staticlib" | "proc-macro"
+                )
+            }) {
+                files.insert(target.src_path.clone());
+            }
+        }
+    }
     let mut failures = Vec::new();
-    for entry in WalkDir::new(&src)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|e| {
-            e.file_type().is_file()
-                && e.path().extension().is_some_and(|ext| ext == "rs")
-                && e.file_name() != "tests.rs"
-        })
-    {
-        let path = entry.path();
-        let count = production_lines(&fs::read_to_string(path)?);
-        let name = relative(&root, path);
+    for path in files {
+        let count = production_lines(&fs::read_to_string(&path)?);
+        let name = relative(&root, &path);
         if count > config.warn_lines {
             println!(
                 "{count:5} {name}{}",
@@ -512,6 +582,8 @@ mod tests {
 pub struct TestWatchdogArgs {
     #[arg(long)]
     pub suite: Option<String>,
+    #[arg(long, short)]
+    pub package: Option<String>,
     #[arg(long)]
     pub all: bool,
     #[arg(long)]
@@ -529,31 +601,66 @@ pub fn test_watchdog(args: TestWatchdogArgs) -> Result<i32> {
         bail!("provide --suite <name> or --all");
     }
     let root = root(&args.root)?;
-    let suites = if let Some(suite) = args.suite {
-        vec![suite]
-    } else {
-        fs::read_dir(root.join("tests"))?
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                entry.path().file_stem().and_then(|stem| {
-                    entry
-                        .path()
-                        .extension()
-                        .is_some_and(|ext| ext == "rs")
-                        .then(|| stem.to_string_lossy().into_owned())
-                })
-            })
-            .collect()
-    };
+    let scope = crate::cargo_scope::discover(&root)?.context("repository has no Cargo manifest")?;
+    if args
+        .package
+        .as_ref()
+        .is_some_and(|name| !scope.packages.iter().any(|package| &package.name == name))
+    {
+        bail!(
+            "package {:?} is not a workspace member",
+            args.package.as_deref().unwrap_or_default()
+        );
+    }
+    let mut suites: Vec<_> = scope
+        .packages
+        .iter()
+        .filter(|package| {
+            args.package
+                .as_ref()
+                .is_none_or(|name| name == &package.name)
+        })
+        .flat_map(|package| {
+            package
+                .targets
+                .iter()
+                .filter(|target| target.kind.iter().any(|kind| kind == "test"))
+                .map(|target| (package.name.clone(), target.name.clone()))
+        })
+        .filter(|(_, suite)| args.suite.as_ref().is_none_or(|selected| selected == suite))
+        .collect();
+    suites.sort();
+    if let Some(suite) = &args.suite {
+        if suites.is_empty() {
+            bail!(
+                "integration test suite {suite:?} was not found in the selected workspace packages"
+            );
+        }
+        if suites.len() > 1 {
+            bail!("integration test suite {suite:?} exists in multiple packages; select one with --package");
+        }
+    }
+    if suites.is_empty() {
+        bail!("no integration test suites found in the selected workspace packages");
+    }
     let mut failed = false;
-    for suite in suites {
+    for (package, suite) in suites {
         let output = Command::new("cargo")
-            .args(["test", "--test", &suite, "--", "--list"])
+            .args([
+                "test",
+                "--package",
+                &package,
+                "--test",
+                &suite,
+                "--",
+                "--list",
+            ])
             .current_dir(&root)
             .output()
             .with_context(|| format!("failed to list tests in {suite}"))?;
         if !output.status.success() {
             eprint!("{}", String::from_utf8_lossy(&output.stdout));
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
             return Ok(2);
         }
         for line in String::from_utf8_lossy(&output.stdout)
@@ -563,12 +670,15 @@ pub fn test_watchdog(args: TestWatchdogArgs) -> Result<i32> {
             if args
                 .pattern
                 .as_ref()
-                .is_some_and(|pattern| !format!("{suite}::{line}").contains(pattern))
+                .is_some_and(|pattern| !format!("{package}::{suite}::{line}").contains(pattern))
             {
                 continue;
             }
-            println!("=== RUN {suite}::{line} (timeout {}s) ===", args.timeout);
-            let status = run_test(&root, &suite, line, args.timeout)?;
+            println!(
+                "=== RUN {package}::{suite}::{line} (timeout {}s) ===",
+                args.timeout
+            );
+            let status = run_test(&root, &package, &suite, line, args.timeout)?;
             if status != 0 {
                 failed = true;
                 if !args.continue_on_fail {
@@ -580,10 +690,12 @@ pub fn test_watchdog(args: TestWatchdogArgs) -> Result<i32> {
     Ok(if failed { 2 } else { 0 })
 }
 
-fn run_test(root: &Path, suite: &str, name: &str, timeout: u64) -> Result<i32> {
+fn run_test(root: &Path, package: &str, suite: &str, name: &str, timeout: u64) -> Result<i32> {
     let mut child = Command::new("cargo")
         .args([
             "test",
+            "--package",
+            package,
             "--test",
             suite,
             name,

@@ -21,10 +21,54 @@ pub fn run(args: &GenerateInventoryArgs) -> Result<i32> {
         .root
         .canonicalize()
         .with_context(|| format!("failed to resolve repository root {}", args.root.display()))?;
-
-    let src_tests = gather_tests(&root, "src")?;
-    let integration_tests = gather_tests(&root, "tests")?;
-    let benches = gather_benches(&root, "benches")?;
+    let scope = crate::cargo_scope::discover(&root)?;
+    let root = scope
+        .as_ref()
+        .map_or(root, |scope| scope.workspace_root.clone());
+    let roots = scope.as_ref().map_or_else(
+        || vec![root.clone()],
+        |scope| scope.member_roots.iter().cloned().collect(),
+    );
+    let mut src_tests = BTreeMap::new();
+    let mut integration_tests = BTreeMap::new();
+    let mut benches = BTreeMap::new();
+    for package in roots {
+        src_tests.extend(gather_tests(&root, &package.join("src"), scope.as_ref())?);
+        integration_tests.extend(gather_tests(&root, &package.join("tests"), scope.as_ref())?);
+        benches.extend(gather_benches(
+            &root,
+            &package.join("benches"),
+            scope.as_ref(),
+        )?);
+    }
+    if let Some(scope) = &scope {
+        for package in &scope.packages {
+            let Some(package_root) = package.manifest_path.parent() else {
+                continue;
+            };
+            for target in &package.targets {
+                if target.kind.iter().any(|kind| kind == "test") {
+                    if target.src_path.starts_with(package_root.join("src"))
+                        || target.src_path.starts_with(package_root.join("tests"))
+                    {
+                        integration_tests.extend(gather_tests(&root, &target.src_path, None)?);
+                    } else {
+                        for file in crate::target_modules::discover(&target.src_path)? {
+                            integration_tests.extend(gather_tests(&root, &file, None)?);
+                        }
+                    }
+                } else if target.kind.iter().any(|kind| kind == "bench") {
+                    if target.src_path.starts_with(package_root.join("benches")) {
+                        benches.extend(gather_benches(&root, &target.src_path, None)?);
+                    } else {
+                        for file in crate::target_modules::discover(&target.src_path)? {
+                            benches.extend(gather_benches(&root, &file, None)?);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let markdown = render_markdown(&src_tests, &integration_tests, &benches);
 
     let output_path = root.join(&args.output);
@@ -51,23 +95,31 @@ pub fn run(args: &GenerateInventoryArgs) -> Result<i32> {
     Ok(0)
 }
 
-fn gather_tests(root: &Path, subdir: &str) -> Result<BTreeMap<String, Vec<String>>> {
+fn gather_tests(
+    root: &Path,
+    search_root: &Path,
+    scope: Option<&crate::cargo_scope::CargoScope>,
+) -> Result<BTreeMap<String, Vec<String>>> {
     let pattern = Regex::new(r"(?m)^\s*(?:async\s+)?fn\s+(should_[A-Za-z0-9_]+)")?;
-    gather_named_functions(root, subdir, &pattern)
+    gather_named_functions(root, search_root, &pattern, scope)
 }
 
-fn gather_benches(root: &Path, subdir: &str) -> Result<BTreeMap<String, Vec<String>>> {
+fn gather_benches(
+    root: &Path,
+    search_root: &Path,
+    scope: Option<&crate::cargo_scope::CargoScope>,
+) -> Result<BTreeMap<String, Vec<String>>> {
     let bench_pattern = Regex::new(r"(?m)^\s*fn\s+(bench_[A-Za-z0-9_]+)")?;
-    let stress_pattern =
-        Regex::new(r"(?m)^\s*#\s*\[\s*stress_test.*\]\s*\n\s*fn\s+([A-Za-z0-9_]+)")?;
+    let stress_pattern = Regex::new(
+        r"(?m)^\s*#\s*\[\s*(?:stress|stress_test)(?:\s*\([^]]*\))?\s*\]\s*\n\s*fn\s+([A-Za-z0-9_]+)",
+    )?;
 
-    let mut mapping = gather_named_functions(root, subdir, &bench_pattern)?;
-    let bench_root = root.join(subdir);
-    if !bench_root.exists() {
+    let mut mapping = gather_named_functions(root, search_root, &bench_pattern, scope)?;
+    if !search_root.exists() {
         return Ok(mapping);
     }
 
-    for file in rust_files_under(&bench_root) {
+    for file in rust_files_under(search_root, scope)? {
         let text = fs::read_to_string(&file)
             .with_context(|| format!("failed to read {}", file.display()))?;
         let names = mapping.entry(relative_path(root, &file)).or_default();
@@ -89,16 +141,16 @@ fn gather_benches(root: &Path, subdir: &str) -> Result<BTreeMap<String, Vec<Stri
 
 fn gather_named_functions(
     root: &Path,
-    subdir: &str,
+    search_root: &Path,
     pattern: &Regex,
+    scope: Option<&crate::cargo_scope::CargoScope>,
 ) -> Result<BTreeMap<String, Vec<String>>> {
-    let search_root = root.join(subdir);
     let mut mapping = BTreeMap::new();
     if !search_root.exists() {
         return Ok(mapping);
     }
 
-    for file in rust_files_under(&search_root) {
+    for file in rust_files_under(search_root, scope)? {
         let text = fs::read_to_string(&file)
             .with_context(|| format!("failed to read {}", file.display()))?;
         let mut names = Vec::new();
@@ -129,16 +181,28 @@ fn is_commented_out(text: &str, match_start: usize) -> bool {
     prefix.starts_with("//") || prefix.starts_with("///") || prefix.starts_with("/*")
 }
 
-fn rust_files_under(root: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = WalkDir::new(root)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "rs"))
-        .map(walkdir::DirEntry::into_path)
-        .collect();
+fn rust_files_under(
+    root: &Path,
+    scope: Option<&crate::cargo_scope::CargoScope>,
+) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut entries = WalkDir::new(root).into_iter();
+    while let Some(entry) = entries.next() {
+        let entry = entry.with_context(|| format!("failed to walk {}", root.display()))?;
+        if entry.depth() > 0
+            && entry.file_type().is_dir()
+            && scope.is_some_and(|scope| !scope.member_roots.contains(entry.path()))
+            && crate::cargo_scope::has_manifest(entry.path())?
+        {
+            entries.skip_current_dir();
+            continue;
+        }
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "rs") {
+            files.push(entry.into_path());
+        }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 fn relative_path(root: &Path, path: &Path) -> String {
@@ -217,7 +281,7 @@ mod tests {
         .expect("write fixture");
 
         // Act
-        let inventory = gather_tests(&root, "tests").expect("generate inventory");
+        let inventory = gather_tests(&root, &root.join("tests"), None).expect("generate inventory");
         std::fs::remove_dir_all(&root).expect("remove fixture directory");
 
         // Assert

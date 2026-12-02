@@ -1,5 +1,3 @@
-mod cargo_scope;
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -10,7 +8,7 @@ use regex::Regex;
 use serde::Serialize;
 use walkdir::WalkDir;
 
-use self::cargo_scope::CargoScope;
+use crate::cargo_scope::{self, CargoScope};
 
 #[derive(Debug, Args, Clone)]
 pub struct ValidateTestsArgs {
@@ -85,6 +83,22 @@ fn collect_repo_results(scan_root: &Path, scope: Option<&CargoScope>) -> Result<
         files.extend(scope.test_files.iter().cloned());
         for member in &scope.member_roots {
             collect_package_files(member, Some(&scope.member_roots), &mut files)?;
+        }
+        for package in &scope.packages {
+            let Some(package_root) = package.manifest_path.parent() else {
+                continue;
+            };
+            for target in package
+                .targets
+                .iter()
+                .filter(|target| target.kind.iter().any(|kind| kind == "test"))
+            {
+                if !target.src_path.starts_with(package_root.join("src"))
+                    && !target.src_path.starts_with(package_root.join("tests"))
+                {
+                    files.extend(crate::target_modules::discover(&target.src_path)?);
+                }
+            }
         }
     } else {
         collect_package_files(scan_root, None, &mut files)?;

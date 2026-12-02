@@ -85,8 +85,8 @@ cntryl-tools validate-tests --json report.json
 ```
 
 Both invocations scan every Cargo workspace member. The scan covers each
-member's `src` and `tests` trees and the entry files of integration test
-targets declared in Cargo. It walks through nested workspace members and
+member's `src` and `tests` trees and the source files of custom integration test
+targets declared in Cargo, including their out-of-line modules. It walks through nested workspace members and
 skips nested packages outside the active workspace. Use `--file` to
 check a helper module outside the scanned trees.
 
@@ -98,6 +98,33 @@ without Cargo.
 Relative `--file` and `--json` arguments resolve from the invocation directory.
 In a workspace scan, JSON finding paths are relative to the workspace root.
 Files outside the workspace root appear with absolute paths.
+
+### Cargo workspaces
+
+Repository commands accept a Cargo workspace root or a directory inside a
+member. They discover all workspace members, including members outside the
+default set, and use the workspace root for repository policy and relative
+output paths. Excluded packages are not workspace members. Discovery uses
+offline, locked Cargo metadata and does not fetch dependencies.
+
+- `generate-inventory` scans member source, test, and benchmark trees and
+  declared integration-test and benchmark sources, including custom paths and
+  their out-of-line modules.
+- `validate-benchmarks` checks benchmark targets from every member. Workflow
+  selectors with `-p` or `--package` cover that package; `--workspace` or `--all` covers
+  all members; unqualified commands cover Cargo's default members. Use
+  `package::target` in `manual_targets` when target names are duplicated.
+- `check-module-sizes` checks member source trees and declared library and
+  binary entry files, with allowlist paths relative to the workspace root.
+- `test-watchdog --all` runs declared integration-test targets in all members.
+  Use `--suite NAME --package PACKAGE` when multiple members have the same
+  suite name. `--package` also restricts `--all` to one member.
+- `summarize-benchmarks` reads and writes under Cargo's workspace target
+  directory, including a configured `CARGO_TARGET_DIR`.
+
+`validate-docs` reads repository policy from the workspace root. The inventory,
+documentation, and summary commands also work outside a Cargo repository, using
+the supplied directory as their root.
 
 ## Repository policy
 

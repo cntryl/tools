@@ -7,33 +7,40 @@ use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 
 #[derive(Debug)]
-pub(super) struct CargoScope {
-    pub(super) workspace_root: PathBuf,
-    pub(super) member_roots: BTreeSet<PathBuf>,
-    pub(super) test_files: BTreeSet<PathBuf>,
+pub(crate) struct CargoScope {
+    pub(crate) workspace_root: PathBuf,
+    pub(crate) target_directory: PathBuf,
+    pub(crate) member_roots: BTreeSet<PathBuf>,
+    pub(crate) test_files: BTreeSet<PathBuf>,
+    pub(crate) packages: Vec<Package>,
+    pub(crate) default_members: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
 struct Metadata {
     workspace_root: PathBuf,
+    target_directory: PathBuf,
     workspace_members: Vec<String>,
+    workspace_default_members: Vec<String>,
     packages: Vec<Package>,
 }
 
-#[derive(Deserialize)]
-struct Package {
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Package {
     id: String,
-    manifest_path: PathBuf,
-    targets: Vec<Target>,
+    pub(crate) name: String,
+    pub(crate) manifest_path: PathBuf,
+    pub(crate) targets: Vec<Target>,
 }
 
-#[derive(Deserialize)]
-struct Target {
-    kind: Vec<String>,
-    src_path: PathBuf,
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Target {
+    pub(crate) name: String,
+    pub(crate) kind: Vec<String>,
+    pub(crate) src_path: PathBuf,
 }
 
-pub(super) fn discover(cwd: &Path) -> Result<Option<CargoScope>> {
+pub(crate) fn discover(cwd: &Path) -> Result<Option<CargoScope>> {
     if !has_ancestor_manifest(cwd)? {
         return Ok(None);
     }
@@ -70,6 +77,9 @@ pub(super) fn discover(cwd: &Path) -> Result<Option<CargoScope>> {
 
     let mut member_roots = BTreeSet::new();
     let mut test_files = BTreeSet::new();
+    let mut members = Vec::new();
+    let default_ids: BTreeSet<_> = metadata.workspace_default_members.into_iter().collect();
+    let mut default_members = BTreeSet::new();
     for member_id in metadata.workspace_members {
         let package = packages_by_id.get(member_id.as_str()).with_context(|| {
             format!("Cargo metadata workspace member {member_id:?} has no resolved package")
@@ -85,6 +95,10 @@ pub(super) fn discover(cwd: &Path) -> Result<Option<CargoScope>> {
             })?
             .to_path_buf();
         member_roots.insert(member_root);
+        if default_ids.contains(&package.id) {
+            default_members.insert(package.name.clone());
+        }
+        members.push((*package).clone());
 
         for target in &package.targets {
             if target.kind.iter().any(|kind| kind == "test") {
@@ -95,8 +109,11 @@ pub(super) fn discover(cwd: &Path) -> Result<Option<CargoScope>> {
 
     Ok(Some(CargoScope {
         workspace_root: metadata.workspace_root,
+        target_directory: metadata.target_directory,
         member_roots,
         test_files,
+        packages: members,
+        default_members,
     }))
 }
 
@@ -109,7 +126,7 @@ fn has_ancestor_manifest(cwd: &Path) -> Result<bool> {
     Ok(false)
 }
 
-pub(super) fn has_manifest(directory: &Path) -> Result<bool> {
+pub(crate) fn has_manifest(directory: &Path) -> Result<bool> {
     let manifest = directory.join("Cargo.toml");
     match fs::metadata(&manifest) {
         Ok(metadata) => Ok(metadata.is_file()),

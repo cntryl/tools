@@ -89,13 +89,20 @@ fn value_for_row(value: &str, row: &Mapping) -> Option<String> {
     Some(value.to_string())
 }
 
+fn complete_argument(command: &str, end: usize) -> bool {
+    command[end..]
+        .chars()
+        .next()
+        .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"' | ';' | '&' | '|' | ')'))
+}
+
 fn command_selectors(run: &str, rows: &[Mapping]) -> Result<Vec<Selector>> {
     let commands = Regex::new(r"(?m)cargo\s+bench\b[^\n]*")?;
     let target = Regex::new(
         r#"--bench(?:\s+|=)['\"]?(\$\{\{\s*matrix\.[A-Za-z0-9_]+\s*\}\}|[A-Za-z0-9_.*-]+)"#,
     )?;
     let package = Regex::new(
-        r#"(?:^|\s)(?:-p\s*|--package(?:\s+|=))['\"]?(\$\{\{\s*matrix\.[A-Za-z0-9_]+\s*\}\}|[A-Za-z0-9_.@-]+)"#,
+        r#"(?:^|\s)(?:-p\s*|--package(?:\s+|=))['\"]?(\$\{\{\s*matrix\.[A-Za-z0-9_]+\s*\}\}|[A-Za-z0-9_.*@-]+)"#,
     )?;
     let package_flag = Regex::new(r"(?:^|\s)(?:-p\S*|--package(?:\s|=|$))")?;
     let exclude = Regex::new(
@@ -108,14 +115,17 @@ fn command_selectors(run: &str, rows: &[Mapping]) -> Result<Vec<Selector>> {
         let command = command.as_str();
         let targets: Vec<_> = target
             .captures_iter(command)
+            .filter(|capture| complete_argument(command, capture.get(1).unwrap().end()))
             .map(|capture| capture[1].to_string())
             .collect();
         let packages: Vec<_> = package
             .captures_iter(command)
+            .filter(|capture| complete_argument(command, capture.get(1).unwrap().end()))
             .map(|capture| capture[1].to_string())
             .collect();
         let excludes: Vec<_> = exclude
             .captures_iter(command)
+            .filter(|capture| complete_argument(command, capture.get(1).unwrap().end()))
             .map(|capture| capture[1].to_string())
             .collect();
         if package_flag.find_iter(command).count() != packages.len()
@@ -220,6 +230,7 @@ fn reusable_runs_bench_input(document: &Value) -> Result<Option<bool>> {
     let input = Regex::new(r"^\$\{\{\s*inputs\.bench\s*\}\}$")?;
     let commands = Regex::new(r"(?m)cargo\s+bench\b[^\n]*")?;
     let package = Regex::new(r"(?:^|\s)(?:-p|--package)(?:\s|=)")?;
+    let exclude = Regex::new(r"(?:^|\s)--exclude(?:\s|=|$)")?;
     let workspace = Regex::new(r"(?:^|\s)--workspace(?:\s|$)")?;
     let Some(jobs) = document.get("jobs").and_then(Value::as_mapping) else {
         return Ok(None);
@@ -247,7 +258,10 @@ fn reusable_runs_bench_input(document: &Value) -> Result<Option<bool>> {
                 {
                     for command in commands.find_iter(run) {
                         let command = command.as_str();
-                        if bench_arg.is_match(command) && !package.is_match(command) {
+                        if bench_arg.is_match(command)
+                            && !package.is_match(command)
+                            && !exclude.is_match(command)
+                        {
                             return Ok(Some(workspace.is_match(command)));
                         }
                     }

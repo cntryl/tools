@@ -85,7 +85,11 @@ fn should_validate_all_workspace_benchmarks_from_a_member() {
     );
     let output = run(root.path(), &["validate-benchmarks"]);
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(error.contains("does not execute bench_b"), "{error}");
     assert!(!error.contains("bench_excluded"), "{error}");
 }
@@ -151,6 +155,24 @@ fn should_respect_package_options_and_exclusions_in_benchmark_commands() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    write(root.path(), "bench.yml", "on:\n  workflow_dispatch:\nrun: cargo bench -p 'workspace-*' --bench=bench_a --bench=bench_b\n");
+    let output = run(root.path(), &["validate-benchmarks"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn should_not_credit_partially_parsed_package_patterns() {
+    let root = workspace();
+    write(root.path(), "bench.yml", "on:\n  workflow_dispatch:\njobs:\n  a:\n    steps:\n      - run: cargo bench -p 'workspace-a?' --bench bench_a\n  b:\n    steps:\n      - run: cargo bench -p workspace-b --bench bench_b\n");
+    let output = run(root.path(), &["validate-benchmarks"]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(error.contains("bench_a (package workspace-a)"), "{error}");
+    assert!(!error.contains("bench_b (package workspace-b)"), "{error}");
 }
 
 #[test]
@@ -327,6 +349,14 @@ fn should_credit_a_reusable_workflow_only_when_it_runs_the_bench_input() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    write(root.path(), ".github/workflows/reusable.yml", "on:\n  workflow_call:\njobs:\n  bench:\n    env:\n      BENCH_NAME: '${{ inputs.bench }}'\n    steps:\n      - run: cargo bench --workspace --exclude workspace-b --bench \"$BENCH_NAME\"\n");
+    let output = run(root.path(), &["validate-benchmarks"]);
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("bench_b (package workspace-b)"));
     write(root.path(), ".github/workflows/reusable.yml", "on:\n  workflow_call:\njobs:\n  bench:\n    env:\n      BENCH_NAME: '${{ inputs.bench }}'\n    steps:\n      - run: echo \"$BENCH_NAME\"\n");
     let output = run(root.path(), &["validate-benchmarks"]);
     assert!(!output.status.success());

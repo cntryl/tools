@@ -382,7 +382,7 @@ pub fn validate_benchmarks(args: ValidateBenchmarksArgs) -> Result<i32> {
         if !workflow_targets.iter().any(|selector| {
             let package_matches = selector.package.as_ref().map_or_else(
                 || selector.workspace || scope.default_members.contains(package),
-                |name| name == package,
+                |name| cargo_glob_matches(name, package),
             );
             package_matches
                 && !selector

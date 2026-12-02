@@ -162,6 +162,17 @@ fn should_respect_package_options_and_exclusions_in_benchmark_commands() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    write(
+        root.path(),
+        "bench.yml",
+        "on:\n  workflow_dispatch:\nrun: cargo bench --all --bench=bench_a --bench=bench_b\n",
+    );
+    let output = run(root.path(), &["validate-benchmarks"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

@@ -111,7 +111,7 @@ offline, locked Cargo metadata and does not fetch dependencies.
   declared integration-test and benchmark sources, including custom paths and
   their out-of-line modules.
 - `validate-benchmarks` checks benchmark targets from every member. Workflow
-  selectors with `-p` or `--package` cover that package; `--workspace` covers
+  selectors with `-p` or `--package` cover that package; `--workspace` or `--all` covers
   all members; unqualified commands cover Cargo's default members. Use
   `package::target` in `manual_targets` when target names are duplicated.
 - `check-module-sizes` checks member source trees and declared library and

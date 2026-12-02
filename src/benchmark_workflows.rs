@@ -109,7 +109,7 @@ fn command_selectors(run: &str, rows: &[Mapping]) -> Result<Vec<Selector>> {
         r#"(?:^|\s)--exclude(?:\s+|=)['\"]?(\$\{\{\s*matrix\.[A-Za-z0-9_]+\s*\}\}|[A-Za-z0-9_.*-]+)"#,
     )?;
     let exclude_flag = Regex::new(r"(?:^|\s)--exclude(?:\s|=|$)")?;
-    let workspace = Regex::new(r"(?:^|\s)--workspace(?:\s|$)")?;
+    let workspace = Regex::new(r"(?:^|\s)--(?:workspace|all)(?:\s|$)")?;
     let mut selectors = Vec::new();
     for command in commands.find_iter(run) {
         let command = command.as_str();
@@ -231,7 +231,7 @@ fn reusable_runs_bench_input(document: &Value) -> Result<Option<bool>> {
     let commands = Regex::new(r"(?m)cargo\s+bench\b[^\n]*")?;
     let package = Regex::new(r"(?:^|\s)(?:-p|--package)(?:\s|=)")?;
     let exclude = Regex::new(r"(?:^|\s)--exclude(?:\s|=|$)")?;
-    let workspace = Regex::new(r"(?:^|\s)--workspace(?:\s|$)")?;
+    let workspace = Regex::new(r"(?:^|\s)--(?:workspace|all)(?:\s|$)")?;
     let Some(jobs) = document.get("jobs").and_then(Value::as_mapping) else {
         return Ok(None);
     };
